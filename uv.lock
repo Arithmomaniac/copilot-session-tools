@@ -281,7 +281,7 @@ wheels = [
 
 [[package]]
 name = "copilot-session-tools"
-version = "0.20.0"
+version = "0.20.1"
 source = { editable = "." }
 dependencies = [
     { name = "jinja2" },

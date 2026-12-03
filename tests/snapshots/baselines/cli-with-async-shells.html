@@ -1226,10 +1226,30 @@ header h1 {
     background-color: rgba(46, 160, 67, 0.05);
 }
 
+.result-block.result-error,
+.result-block.result-warning {
+    padding: 4px 8px;
+    margin: 4px 0;
+    border-left: 0;
+    border-radius: 4px;
+}
+.result-block.result-error { background-color: rgba(239, 68, 68, 0.1); }
+.result-block.result-warning { background-color: rgba(245, 158, 11, 0.12); }
+.result-error strong { color: #b91c1c; }
+.result-warning strong { color: #92400e; }
+.result-error p, .result-warning p { margin: 0; }
+.result-error p + p, .result-warning p + p { margin-top: 4px; }
+.result-error + .result-error, .result-error + .result-warning,
+.result-warning + .result-error, .result-warning + .result-warning { margin-top: 0; }
+
 @media (prefers-color-scheme: dark) {
     .result-block {
         background-color: rgba(46, 160, 67, 0.1);
     }
+    .result-block.result-error { background-color: rgba(248, 113, 113, 0.15); }
+    .result-block.result-warning { background-color: rgba(251, 191, 36, 0.15); }
+    .result-error strong { color: #f87171; }
+    .result-warning strong { color: #fbbf24; }
 }
 
 /* Inline tool invocation blocks */
