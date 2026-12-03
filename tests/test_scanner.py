@@ -3321,6 +3321,127 @@ class TestCLIStructuredSubagentContent:
                     blocks.append(cb)
         return blocks
 
+    def _task_events(self, *lifecycle):
+        return (
+            {
+                "type": "assistant.message",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "data": {
+                    "content": "Delegating.",
+                    "toolRequests": [{"toolCallId": "tc1", "name": "task", "arguments": {"agent_type": "explore", "description": "Find auth code"}}],
+                },
+            },
+            {"type": "tool.execution_start", "timestamp": "2026-01-01T00:02:30Z", "data": {"toolCallId": "tc1", "toolName": "task", "arguments": {"agent_type": "explore"}}},
+            {"type": "subagent.started", "data": {"toolCallId": "tc1", "agentDisplayName": "Explore Agent"}},
+            *lifecycle,
+        )
+
+    def test_task_invocation_records_its_own_start_and_end(self, tmp_path):
+        session = self._parse(
+            tmp_path,
+            *self._task_events(
+                {"type": "tool.execution_complete", "timestamp": "2026-01-01T00:03:00Z", "data": {"toolCallId": "tc1", "success": True, "result": {"content": "Found it"}}},
+                {"type": "subagent.completed", "data": {"toolCallId": "tc1", "agentDisplayName": "Explore Agent"}},
+            ),
+        )
+        [task] = [inv for msg in session.messages for inv in msg.tool_invocations if inv.name == "task"]
+        assert task.start_time == 1767225750000
+        assert task.end_time == 1767225780000
+
+    def test_failure_after_completion_keeps_completed_result(self, tmp_path):
+        from copilot_session_tools.html_exporter import session_to_html
+
+        session = self._parse(
+            tmp_path,
+            *self._task_events(
+                {"type": "tool.execution_complete", "data": {"toolCallId": "tc1", "success": True, "result": {"content": "Found JWT auth"}}},
+                {"type": "subagent.completed", "data": {"toolCallId": "tc1", "agentDisplayName": "Explore Agent"}},
+                {"type": "subagent.failed", "data": {"toolCallId": "tc1", "agentDisplayName": "Explore Agent", "error": "model unavailable"}},
+            ),
+        )
+        assert self._find_blocks(session, "subagent_failed") == []
+        [block] = self._find_blocks(session, "subagent")
+        assert "Found JWT auth" in block.content
+        assert "model unavailable" in block.content_blocks[-1].content
+        html = session_to_html(session, content_set={"agent-details"})
+        assert 'class="content-block content-block-text result-block"' in html
+        assert 'class="content-block content-block-text result-block result-warning"' in html
+
+    def test_failure_after_completion_is_shown_for_delegated_stream(self, tmp_path):
+        error = "model unavailable"
+        session = self._parse(
+            tmp_path,
+            {"type": "tool.execution_start", "data": {"toolCallId": "tc1", "toolName": "task", "arguments": {"agent_type": "explore"}}},
+            {"type": "subagent.started", "agentId": "child-1", "data": {"toolCallId": "tc1"}},
+            {"type": "user.message", "agentId": "child-1", "data": {"content": "Find auth code"}},
+            {"type": "assistant.message", "agentId": "child-1", "data": {"content": "Found JWT auth"}},
+            {"type": "subagent.completed", "agentId": "child-1", "data": {"toolCallId": "tc1"}},
+            {"type": "subagent.failed", "agentId": "child-1", "data": {"toolCallId": "tc1", "error": error}},
+        )
+        [block] = self._find_blocks(session, "subagent")
+        assert [inner.kind for inner in block.content_blocks] == ["subagent", "subagent", "text"]
+        assert error in block.content_blocks[-1].content
+
+    def test_failed_delegated_stream_shows_error(self, tmp_path):
+        error = "model unavailable"
+        session = self._parse(
+            tmp_path,
+            {"type": "tool.execution_start", "data": {"toolCallId": "tc1", "toolName": "task", "arguments": {"agent_type": "explore"}}},
+            {"type": "subagent.started", "agentId": "child-1", "data": {"toolCallId": "tc1"}},
+            {"type": "user.message", "agentId": "child-1", "data": {"content": "Find auth code"}},
+            {"type": "subagent.failed", "agentId": "child-1", "data": {"toolCallId": "tc1", "error": error}},
+        )
+        [block] = self._find_blocks(session, "subagent_failed")
+        assert [inner.kind for inner in block.content_blocks] == ["subagent", "text"]
+        assert error in block.content_blocks[-1].content
+
+    @pytest.mark.parametrize("completed", [False, True])
+    def test_delegated_failure_preserves_markdown_stream(self, tmp_path, completed):
+        from copilot_session_tools import session_to_markdown
+        from copilot_session_tools.html_exporter import session_to_html
+
+        error = "model unavailable"
+        prompt = "Find auth code"
+        answer = "Found JWT auth"
+        events = [
+            {"type": "tool.execution_start", "data": {"toolCallId": "tc1", "toolName": "task", "arguments": {"agent_type": "explore"}}},
+            {"type": "subagent.started", "agentId": "child-1", "data": {"toolCallId": "tc1"}},
+            {"type": "user.message", "agentId": "child-1", "data": {"content": prompt}},
+            {"type": "assistant.message", "agentId": "child-1", "data": {"content": answer}},
+        ]
+        if completed:
+            events.append({"type": "tool.execution_complete", "data": {"toolCallId": "tc1", "success": True, "result": {"content": "Completed task result"}}})
+            events.append({"type": "subagent.completed", "agentId": "child-1", "data": {"toolCallId": "tc1"}})
+        events.append({"type": "subagent.failed", "agentId": "child-1", "data": {"toolCallId": "tc1", "error": error}})
+        session = self._parse(tmp_path, *events)
+
+        markdown = session_to_markdown(session, content_set={"agent-details"})
+        assert f"> **User:**\n>\n> {prompt}" in markdown
+        assert f"> **Assistant:**\n>\n> {answer}" in markdown
+        assert markdown.count(error) == 1
+        assert "<summary>User — completed</summary>" not in markdown
+        detailed_html = session_to_html(session, content_set={"agent-details"})
+        expected_style = "result-warning" if completed else "result-error"
+        assert f"result-block {expected_style}" in detailed_html
+        html = session_to_html(session, content_set=set())
+        assert html.count(error) == 1
+        if completed:
+            assert "Completed task result" in html
+
+    def test_failure_before_completion_is_still_failed(self, tmp_path):
+        from copilot_session_tools.html_exporter import session_to_html
+
+        session = self._parse(
+            tmp_path,
+            *self._task_events(
+                {"type": "subagent.failed", "data": {"toolCallId": "tc1", "agentDisplayName": "Explore Agent", "error": "model unavailable"}},
+                {"type": "tool.execution_complete", "data": {"toolCallId": "tc1", "success": False, "result": {"content": "model unavailable"}}},
+            ),
+        )
+        assert self._find_blocks(session, "subagent") == []
+        assert len(self._find_blocks(session, "subagent_failed")) == 1
+        assert 'class="content-block content-block-text result-block result-error"' in session_to_html(session, content_set={"agent-details"})
+
     def test_subagent_has_structured_content_blocks(self, tmp_path):
         """Subagent block should have structured content_blocks with child tool invocations."""
         session = self._parse(

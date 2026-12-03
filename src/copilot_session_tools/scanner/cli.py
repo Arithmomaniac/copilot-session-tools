@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -34,6 +35,17 @@ _SESSION_REFERENCE_PATTERN = re.compile(
 )
 _FORK_BOUNDARY_PATTERN = re.compile(rf" before event (?P<event_id>{_SESSION_ID_PATTERN})", re.IGNORECASE)
 logger = logging.getLogger(__name__)
+
+
+def _event_epoch_ms(event: dict | None) -> int | None:
+    """Return an event's timestamp in epoch milliseconds, matching VS Code tool timing."""
+    timestamp = event.get("timestamp") if event else None
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        return round(datetime.fromisoformat(timestamp).timestamp() * 1000)
+    except ValueError:
+        return None
 
 
 def _as_tool_argument_dict(arguments: object) -> dict[str, object]:
@@ -521,10 +533,12 @@ class _CliSessionBuilder:
         subagent_completions: set[str] | None = None,
         subagent_child_structured: dict[str, list[tuple]] | None = None,
         agent_display_names: dict[str, str] | None = None,
+        subagent_later_failures: dict[str, str] | None = None,
     ) -> None:
         self.tool_executions = tool_executions
         self.subagent_child_tools = subagent_child_tools or {}
         self.subagent_failures = subagent_failures or {}
+        self.subagent_later_failures = subagent_later_failures or {}
         self.bg_agent_results = bg_agent_results or {}
         self.bg_agent_id_map = bg_agent_id_map or {}
         self.subagent_completions = subagent_completions or set()
@@ -659,6 +673,8 @@ class _CliSessionBuilder:
                 input=input_str,
                 result=result,
                 status=status,
+                start_time=_event_epoch_ms(start_event),
+                end_time=_event_epoch_ms(complete_event),
                 invocation_message=invocation_message,
                 source_type="mcp" if mcp_server_name else None,
             ), None
@@ -834,6 +850,7 @@ class _CliSessionIndex:
     subagent_child_tools: dict[str, list[str]]
     subagent_child_structured: dict[str, list[tuple]]
     subagent_failures: dict[str, str]
+    subagent_later_failures: dict[str, str]
     subagent_completions: set[str]
     bg_agent_results: dict[str, str]
     bg_agent_id_map: dict[str, str]
@@ -857,6 +874,7 @@ def _index_cli_events(events: list[dict]) -> _CliSessionIndex:
     subagent_child_tools: dict[str, list[str]] = {}
     subagent_child_structured: dict[str, list[tuple]] = {}
     subagent_failures: dict[str, str] = {}
+    subagent_later_failures: dict[str, str] = {}
     subagent_completions: set[str] = set()
     subagent_started_ids: set[str] = set()
     bg_agent_results: dict[str, str] = {}
@@ -934,7 +952,9 @@ def _index_cli_events(events: list[dict]) -> _CliSessionIndex:
         elif event_type == "subagent.failed":
             tool_call_id = event_data.get("toolCallId", "")
             if tool_call_id:
-                subagent_failures[tool_call_id] = event_data.get("error") or ""
+                # A failure after completion belongs to a later turn of a multi-turn agent; the task itself completed.
+                failures = subagent_later_failures if tool_call_id in subagent_completions else subagent_failures
+                failures[tool_call_id] = event_data.get("error") or ""
         elif event_type == "subagent.started":
             tool_call_id = event_data.get("toolCallId", "")
             if tool_call_id:
@@ -1005,6 +1025,7 @@ def _index_cli_events(events: list[dict]) -> _CliSessionIndex:
         subagent_child_tools=subagent_child_tools,
         subagent_child_structured=subagent_child_structured,
         subagent_failures=subagent_failures,
+        subagent_later_failures=subagent_later_failures,
         subagent_completions=subagent_completions,
         bg_agent_results=bg_agent_results,
         bg_agent_id_map=bg_agent_id_map,
@@ -1139,6 +1160,7 @@ def _parse_cli_jsonl_file(
             _index.subagent_completions,
             _index.subagent_child_structured,
             _index.agent_display_names,
+            _index.subagent_later_failures,
         )
 
         for event in events:
@@ -1395,6 +1417,11 @@ def _parse_cli_jsonl_file(
                             result_text = ""
                     if result_text:
                         parts.append(result_text)
+                later_failure = builder.subagent_later_failures.get(tool_call_id)
+                later_failure_block = None
+                if later_failure is not None:
+                    later_failure_block = ContentBlock(kind="text", content=f"**Later turn failed:** {later_failure or 'Unknown error'}", description="agent-warning")
+                    parts.append(later_failure_block.content)
                 content = "\n\n".join(parts) if parts else "(no output)"
                 if failed:
                     kind = "subagent_failed"
@@ -1442,11 +1469,16 @@ def _parse_cli_jsonl_file(
                             )
                         )
                 # Add result text as a text block
+                failure_block = None
+                if failed:
+                    error = builder.subagent_failures.get(tool_call_id) or "Unknown error"
+                    failure_block = ContentBlock(kind="text", content=f"**Error:** {error}", description="agent-error")
                 if result_text:
                     nested_blocks.append(ContentBlock(kind="text", content=result_text))
-                elif failed:
-                    error = builder.subagent_failures.get(tool_call_id, "Unknown error")
-                    nested_blocks.append(ContentBlock(kind="text", content=f"**Error:** {error}" if error else "**Error:** Unknown error"))
+                elif failure_block is not None:
+                    nested_blocks.append(failure_block)
+                if later_failure_block is not None:
+                    nested_blocks.append(later_failure_block)
 
                 # Create child ChatMessage for the subagent
                 nested_consolidated_changes = consolidate_cli_file_ops(nested_file_ops, builder.view_base)
@@ -1491,6 +1523,8 @@ def _parse_cli_jsonl_file(
                                 for message in child_session.messages
                             ],
                         )
+                        # Stream turns replace the nested blocks, so re-attach the agent's failure notes after them.
+                        child_msg.content_blocks.extend(b for b in (failure_block, later_failure_block) if b is not None)
                         nested_blocks = child_msg.content_blocks
                         nested_tool_invocations = []
                         nested_command_runs = []

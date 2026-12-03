@@ -717,6 +717,26 @@ class TestAgentBlockquotes:
         summary = session_to_markdown(session, content_set=set())
         assert answer.content not in summary
 
+    @pytest.mark.parametrize("include_system", [False, True])
+    def test_delegated_stream_failure_notes_preserve_system_visibility(self, include_system):
+        system = ChatMessage(role="system", content="Runtime context")
+        answer = ChatMessage(role="assistant", content="Agent answer")
+        notes = [ContentBlock(kind="text", content="**Error:** first error"), ContentBlock(kind="text", content="**Later turn failed:** later error")]
+        children = [system, answer]
+        envelope = ChatMessage(
+            role="assistant",
+            content="",
+            children=children,
+            content_blocks=[ContentBlock(kind="subagent", content=child.content, child_message=child) for child in children] + notes,
+        )
+        parent = ChatMessage(role="assistant", content="", content_blocks=[ContentBlock(kind="subagent_failed", content="", child_message=envelope)])
+        session = ChatSession(session_id="failed-stream", workspace_name=None, workspace_path=None, messages=[parent])
+        markdown = session_to_markdown(session, content_set={"agent-details"} | ({"system-messages"} if include_system else set()))
+        assert (system.content in markdown) == include_system
+        assert "<summary>System — completed</summary>" not in markdown
+        assert answer.content in markdown
+        assert all(markdown.count(note.content) == 1 for note in notes)
+
     def test_subagent_block_rendered_as_details(self):
         """ContentBlock(kind='subagent') should render as a collapsible details block."""
         messages = [

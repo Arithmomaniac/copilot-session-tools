@@ -183,11 +183,16 @@ def _format_message_content(
                 agent_content = block.content
                 if block.child_message:
                     child_message = block.child_message
+                    child_count = len(child_message.children)
                     is_stream = (
                         not child_message.content
                         and bool(child_message.children)
-                        and len(child_message.content_blocks) == len(child_message.children)
-                        and all(part.kind == "subagent" and part.child_message is child for part, child in zip(child_message.content_blocks, child_message.children, strict=True))
+                        and len(child_message.content_blocks) >= child_count
+                        and all(
+                            part.kind == "subagent" and part.child_message is child
+                            for part, child in zip(child_message.content_blocks[:child_count], child_message.children, strict=True)
+                        )
+                        and all(part.kind == "text" for part in child_message.content_blocks[child_count:])
                     )
                     nested_parts = []
                     for child in child_message.children if is_stream else [child_message]:
@@ -206,6 +211,8 @@ def _format_message_content(
                         )
                         if child_content:
                             nested_parts.append(f"**{child.role.title()}:**\n\n{child_content}" if is_stream else child_content)
+                    if is_stream:
+                        nested_parts.extend(part.content for part in child_message.content_blocks[child_count:] if part.content.strip())
                     agent_content = "\n\n".join(nested_parts)
                 agent_content = "\n".join(f"> {line}" if line else ">" for line in agent_content.splitlines())
                 parts.append(f"<details>\n<summary>{agent_name} — {status}</summary>\n\n{agent_content}\n\n</details>")
